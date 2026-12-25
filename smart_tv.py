@@ -19,6 +19,7 @@ Keyboard shortcuts (set up by install.sh) send the running service a signal:
 """
 import fcntl
 import glob
+import json
 import math
 import os
 import shutil
@@ -88,6 +89,9 @@ APPS = [
         "cmd": ["flatpak", "run", "com.heroicgameslauncher.hgl", "--fullscreen", "--console"],
         "flatpak": "com.heroicgameslauncher.hgl",
         "icon": ["com.heroicgameslauncher.hgl"], "glyph": "H", "pad": "native",
+        # Heroic can hide its window when a game starts ("Minimize after launch")
+        # and never shows it again. Starting it a second time does.
+        "hides": "heroic",
     },
     {
         "id": "discord", "name": "Discord", "theme": "discord",
@@ -202,6 +206,40 @@ def run_quiet(cmd, timeout=5):
 def steam_running():
     r = run_quiet(["pgrep", "-x", "steam"])
     return bool(r and r.returncode == 0)
+
+
+def wine_game_running():
+    r = run_quiet(["pgrep", "-x", "wineserver"])
+    return bool(r and r.returncode == 0)
+
+
+def niri(*args):
+    """Output of a niri query as JSON, or None when we don't run under niri."""
+    if not os.environ.get("NIRI_SOCKET"):
+        return None
+    r = run_quiet(["niri", "msg", "--json", *args])
+    try:
+        return json.loads(r.stdout)
+    except (AttributeError, ValueError):
+        return None
+
+
+def niri_window(app_id):
+    """The newest niri window whose app id contains `app_id`, or None."""
+    wins = [w for w in niri("windows") or [] if app_id in (w.get("app_id") or "").lower()]
+    return max(wins, key=lambda w: w["id"], default=None)
+
+
+def niri_front(win):
+    """Focus the window and make it fullscreen."""
+    wid = str(win["id"])
+    run_quiet(["niri", "msg", "action", "focus-window", "--id", wid])
+    out = next((w["output"] for w in niri("workspaces") or [] if w["id"] == win["workspace_id"]), None)
+    screen = ((niri("outputs") or {}).get(out) or {}).get("logical") or {}
+    size = (win.get("layout") or {}).get("window_size")
+    # The action is a toggle, so only use it when the window doesn't fill the screen yet.
+    if screen and size and list(size) != [screen["width"], screen["height"]]:
+        run_quiet(["niri", "msg", "action", "fullscreen-window", "--id", wid])
 
 
 def scope_name(app):
@@ -589,7 +627,10 @@ class SmartTV:
         if app.get("panel"):
             self.open_ha(app)
             return
-        if aid in self.running and self.current == aid:
+        if app.get("hides") and aid in self.running and not self.starting(aid):
+            if self.back_to_hiding(app):
+                return
+        elif aid in self.running and self.current == aid:
             print(f"back to {aid}", flush=True)
             self.close()            # close() also brings X11 apps back to front
             return
@@ -608,6 +649,8 @@ class SmartTV:
         elif aid in self.running:
             # Steam and Heroic bring their window to front when started again.
             self.spawn(app["cmd"])
+            if app.get("hides") and os.environ.get("NIRI_SOCKET"):
+                GLib.timeout_add(LAUNCH_SPLASH_MS + 300, self.front_when_shown, app, time.monotonic() + 20)
         else:
             self.spawn(app["cmd"], unit=scope_name(app))
             if app.get("x11_class"):
@@ -617,6 +660,32 @@ class SmartTV:
         self.launched[aid] = time.monotonic()
         self.running.add(aid)
         self.splash(f"Spouštím {app['name']}", app)
+
+    def starting(self, aid):
+        return time.monotonic() - self.launched.get(aid, -LAUNCH_GRACE_S) < LAUNCH_GRACE_S
+
+    def back_to_hiding(self, app):
+        """Return to a running app that may have hidden its window.
+        False means the window is gone and the app has to be started again to show it."""
+        win = niri_window(app["hides"])
+        if win is None and not wine_game_running():
+            return False
+        print(f"back to {app['id']}", flush=True)
+        self.current = app["id"]
+        self.close()
+        if win is not None and not wine_game_running():
+            niri_front(win)
+        return True
+
+    def front_when_shown(self, app, until):
+        """niri: bring the window to front once it's there and the splash is gone."""
+        if self.current != app["id"] or time.monotonic() > until:
+            return False
+        win = niri_window(app["hides"])
+        if win is None or self.window:
+            return True
+        niri_front(win)
+        return False
 
     def start_web(self, app):
         # One web app at a time. A running one is restarted, because we
